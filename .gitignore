@@ -18,6 +18,7 @@ env/
 .env
 *.env
 service_account_credentials.json
+service_account.json
 credentials.json
 token.json
 
