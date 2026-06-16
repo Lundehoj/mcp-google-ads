@@ -1471,6 +1471,252 @@ async def list_resources(
     # Use your existing run_gaql function to execute this query
     return await run_gaql(customer_id, query)
 
+# Keyword Planner constants
+# Verified against the live API (language_constant / geo_target_constant):
+#   languageConstants/1009 = Danish, geoTargetConstants/2208 = Denmark
+DEFAULT_LANGUAGE_ID = "1009"   # Danish
+DEFAULT_GEO_TARGET_ID = "2208" # Denmark
+
+def _format_competition(metrics: dict) -> str:
+    """Format competition level + index into a readable string."""
+    level = metrics.get("competition", "UNSPECIFIED")
+    index = metrics.get("competitionIndex")
+    if index is not None:
+        return f"{level} ({index}/100)"
+    return level
+
+def _format_bid_range(metrics: dict, currency: str) -> str:
+    """Format the top-of-page bid range from micros into currency units."""
+    low = metrics.get("lowTopOfPageBidMicros")
+    high = metrics.get("highTopOfPageBidMicros")
+    if low is None and high is None:
+        return "N/A"
+    low_val = f"{int(low) / 1_000_000:.2f}" if low is not None else "?"
+    high_val = f"{int(high) / 1_000_000:.2f}" if high is not None else "?"
+    return f"{low_val}-{high_val} {currency}"
+
+def _format_keyword_metrics_rows(results: list, metrics_key: str, currency: str) -> list:
+    """Build sorted output rows from keyword idea/historical results.
+
+    metrics_key is 'keywordIdeaMetrics' (generateKeywordIdeas) or
+    'keywordMetrics' (generateKeywordHistoricalMetrics).
+    """
+    rows = []
+    for result in results:
+        text = result.get("text", "N/A")
+        metrics = result.get(metrics_key, {}) or {}
+        avg_searches = int(metrics.get("avgMonthlySearches", 0) or 0)
+        competition = _format_competition(metrics)
+        bid_range = _format_bid_range(metrics, currency)
+        rows.append((text, avg_searches, competition, bid_range))
+    # Sort by average monthly searches, highest first
+    rows.sort(key=lambda r: r[1], reverse=True)
+    return rows
+
+@mcp.tool()
+async def generate_keyword_ideas(
+    customer_id: str = Field(description="Google Ads customer ID (10 digits, no dashes). Example: '9873186703'"),
+    keywords: List[str] = Field(default=None, description="Seed keywords to generate ideas from, e.g. ['firmajulefrokost', 'julefrokost kbh']. Optional if page_url is given."),
+    page_url: str = Field(default=None, description="Landing page or competitor URL to derive keyword ideas from. Optional if keywords are given."),
+    language_id: str = Field(default=DEFAULT_LANGUAGE_ID, description="Language constant ID. Default '1009' (Danish). E.g. '1000' for English."),
+    geo_target_id: str = Field(default=DEFAULT_GEO_TARGET_ID, description="Geo target constant ID. Default '2208' (Denmark). E.g. '2752' for Sweden."),
+    network: str = Field(default="GOOGLE_SEARCH", description="Search network: 'GOOGLE_SEARCH' (default, more precise volume) or 'GOOGLE_SEARCH_AND_PARTNERS'."),
+    limit: int = Field(default=50, description="Maximum number of keyword ideas to return (default 50).")
+) -> str:
+    """
+    Generate keyword ideas with search volume, competition and bid estimates (Google Keyword Planner).
+
+    This is the main keyword research tool. Provide seed keywords, a page URL, or both,
+    and Google returns related keyword ideas with average monthly searches, competition
+    level and top-of-page bid estimates. This is a pure read/generate call - it does NOT
+    create or modify anything in the account.
+
+    RECOMMENDED WORKFLOW:
+    1. First run list_accounts() to get available account IDs
+    2. Then run get_account_currency() so bid estimates are interpreted in the right currency
+    3. Run this command with seed keywords and/or a page URL
+
+    Args:
+        customer_id: The Google Ads customer ID as a string (10 digits, no dashes)
+        keywords: Seed keywords (list). At least one of keywords/page_url is required.
+        page_url: Page URL to derive ideas from. At least one of keywords/page_url is required.
+        language_id: Language constant ID (default '1009' = Danish)
+        geo_target_id: Geo target constant ID (default '2208' = Denmark)
+        network: 'GOOGLE_SEARCH' or 'GOOGLE_SEARCH_AND_PARTNERS'
+        limit: Max number of ideas to return
+
+    Returns:
+        Formatted table of keyword ideas sorted by average monthly searches
+
+    Example:
+        customer_id: "2839411343"
+        keywords: ["firmajulefrokost", "julefrokost firma"]
+        geo_target_id: "2208"
+    """
+    # Normalize inputs - Field defaults can arrive as the sentinel when omitted
+    seed_keywords = [k for k in (keywords or []) if k and k.strip()]
+    url = (page_url or "").strip()
+
+    if not seed_keywords and not url:
+        return "Error: provide at least one of 'keywords' (seed words) or 'page_url'."
+
+    try:
+        creds = get_credentials()
+        headers = get_headers(creds)
+        formatted_customer_id = format_customer_id(customer_id)
+
+        # Build request body (REST uses camelCase field names)
+        payload: Dict[str, Any] = {
+            "language": f"languageConstants/{language_id}",
+            "geoTargetConstants": [f"geoTargetConstants/{geo_target_id}"],
+            "keywordPlanNetwork": network,
+            "pageSize": min(max(limit, 1), 1000),
+        }
+
+        # Exactly one seed type may be set
+        if seed_keywords and url:
+            payload["keywordAndUrlSeed"] = {"url": url, "keywords": seed_keywords}
+        elif seed_keywords:
+            payload["keywordSeed"] = {"keywords": seed_keywords}
+        else:
+            payload["urlSeed"] = {"url": url}
+
+        url_endpoint = f"https://googleads.googleapis.com/{API_VERSION}/customers/{formatted_customer_id}:generateKeywordIdeas"
+        response = requests.post(url_endpoint, headers=headers, json=payload)
+
+        if response.status_code != 200:
+            return f"Error generating keyword ideas: {response.text}"
+
+        results = response.json().get("results", [])
+        if not results:
+            return "No keyword ideas found for the given seeds."
+
+        rows = _format_keyword_metrics_rows(results, "keywordIdeaMetrics", "")
+        rows = rows[:limit]
+
+        seed_desc = []
+        if seed_keywords:
+            seed_desc.append(f"seeds: {', '.join(seed_keywords)}")
+        if url:
+            seed_desc.append(f"url: {url}")
+
+        output_lines = [
+            f"Keyword ideas for Account {formatted_customer_id} ({'; '.join(seed_desc)})",
+            f"Language: {language_id} | Geo: {geo_target_id} | Network: {network}",
+            "Note: bid estimates are top-of-page low-high in account currency (run get_account_currency first).",
+            "-" * 90,
+            f"{'Keyword':<45} | {'Avg/mo':>8} | {'Competition':<16} | Top-of-page bid (micros)",
+            "-" * 90,
+        ]
+        for text, avg_searches, competition, _bid in rows:
+            output_lines.append(f"{text[:45]:<45} | {avg_searches:>8,} | {competition:<16}")
+
+        # Append bid detail in a second pass so the table stays readable
+        output_lines.append("-" * 90)
+        output_lines.append("Bid estimates (top-of-page low-high, micros = millionths of currency):")
+        for result in results[:limit]:
+            metrics = result.get("keywordIdeaMetrics", {}) or {}
+            low = metrics.get("lowTopOfPageBidMicros")
+            high = metrics.get("highTopOfPageBidMicros")
+            if low is not None or high is not None:
+                low_v = f"{int(low)/1_000_000:.2f}" if low is not None else "?"
+                high_v = f"{int(high)/1_000_000:.2f}" if high is not None else "?"
+                output_lines.append(f"  {result.get('text', 'N/A')[:45]:<45} {low_v} - {high_v}")
+
+        return "\n".join(output_lines)
+
+    except Exception as e:
+        return f"Error generating keyword ideas: {str(e)}"
+
+@mcp.tool()
+async def generate_keyword_historical_metrics(
+    customer_id: str = Field(description="Google Ads customer ID (10 digits, no dashes). Example: '9873186703'"),
+    keywords: List[str] = Field(description="Exact list of keywords to get historical metrics for, e.g. ['firmajulefrokost', 'julefrokost odense']."),
+    language_id: str = Field(default=DEFAULT_LANGUAGE_ID, description="Language constant ID. Default '1009' (Danish)."),
+    geo_target_id: str = Field(default=DEFAULT_GEO_TARGET_ID, description="Geo target constant ID. Default '2208' (Denmark)."),
+    network: str = Field(default="GOOGLE_SEARCH", description="Search network: 'GOOGLE_SEARCH' (default) or 'GOOGLE_SEARCH_AND_PARTNERS'.")
+) -> str:
+    """
+    Get historical search volume, competition and bid estimates for an exact keyword list.
+
+    Use this when you already have a specific list of keywords and just want the numbers
+    for exactly those words - no new keyword suggestions. This is a pure read/generate call;
+    it does NOT create or modify anything in the account.
+
+    RECOMMENDED WORKFLOW:
+    1. First run list_accounts() to get available account IDs
+    2. Then run get_account_currency() so bid estimates are interpreted in the right currency
+    3. Run this command with your keyword list
+
+    Args:
+        customer_id: The Google Ads customer ID as a string (10 digits, no dashes)
+        keywords: The exact keywords to look up (list)
+        language_id: Language constant ID (default '1009' = Danish)
+        geo_target_id: Geo target constant ID (default '2208' = Denmark)
+        network: 'GOOGLE_SEARCH' or 'GOOGLE_SEARCH_AND_PARTNERS'
+
+    Returns:
+        Formatted table of historical metrics sorted by average monthly searches
+
+    Example:
+        customer_id: "2839411343"
+        keywords: ["firmajulefrokost", "julefrokost firma", "julefrokost odense"]
+    """
+    keyword_list = [k for k in (keywords or []) if k and k.strip()]
+    if not keyword_list:
+        return "Error: provide at least one keyword in 'keywords'."
+
+    try:
+        creds = get_credentials()
+        headers = get_headers(creds)
+        formatted_customer_id = format_customer_id(customer_id)
+
+        payload: Dict[str, Any] = {
+            "keywords": keyword_list,
+            "language": f"languageConstants/{language_id}",
+            "geoTargetConstants": [f"geoTargetConstants/{geo_target_id}"],
+            "keywordPlanNetwork": network,
+        }
+
+        url_endpoint = f"https://googleads.googleapis.com/{API_VERSION}/customers/{formatted_customer_id}:generateKeywordHistoricalMetrics"
+        response = requests.post(url_endpoint, headers=headers, json=payload)
+
+        if response.status_code != 200:
+            return f"Error generating historical metrics: {response.text}"
+
+        results = response.json().get("results", [])
+        if not results:
+            return "No historical metrics found for the given keywords."
+
+        rows = _format_keyword_metrics_rows(results, "keywordMetrics", "")
+
+        output_lines = [
+            f"Keyword historical metrics for Account {formatted_customer_id}",
+            f"Language: {language_id} | Geo: {geo_target_id} | Network: {network}",
+            "Note: bid estimates are top-of-page low-high in account currency (run get_account_currency first).",
+            "-" * 90,
+            f"{'Keyword':<45} | {'Avg/mo':>8} | {'Competition':<16}",
+            "-" * 90,
+        ]
+        for text, avg_searches, competition, _bid in rows:
+            output_lines.append(f"{text[:45]:<45} | {avg_searches:>8,} | {competition:<16}")
+
+        output_lines.append("-" * 90)
+        output_lines.append("Bid estimates (top-of-page low-high, account currency):")
+        for result in results:
+            metrics = result.get("keywordMetrics", {}) or {}
+            low = metrics.get("lowTopOfPageBidMicros")
+            high = metrics.get("highTopOfPageBidMicros")
+            if low is not None or high is not None:
+                low_v = f"{int(low)/1_000_000:.2f}" if low is not None else "?"
+                high_v = f"{int(high)/1_000_000:.2f}" if high is not None else "?"
+                output_lines.append(f"  {result.get('text', 'N/A')[:45]:<45} {low_v} - {high_v}")
+
+        return "\n".join(output_lines)
+
+    except Exception as e:
+        return f"Error generating historical metrics: {str(e)}"
+
 if __name__ == "__main__":
     # Start the MCP server on stdio transport
     mcp.run(transport="stdio")
